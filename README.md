@@ -19,6 +19,7 @@
 ## Features
 
 - **No sign in.** It reads the current song from Windows media controls, so there is no Spotify account to connect.
+- **Click to jump.** Click any line to skip the song to that moment.
 - **Word by word highlighting.** Each word fills with a soft sweep and lifts slightly as it is sung.
 - **Frosted glass** that takes its colour from the album art.
 - **Always on top.** Drag it anywhere, resize it, and it remembers where you left it.
@@ -45,6 +46,7 @@ To keep it handy, right click the `.exe`, choose **Show more options**, then **P
 
 | Action | How |
 | --- | --- |
+| Jump to a line | Click it |
 | Move | Drag the panel |
 | Resize | Drag the bottom right corner |
 | Change text size | Mouse wheel |

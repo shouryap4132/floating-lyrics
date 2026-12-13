@@ -10,7 +10,7 @@ spicy_key.txt in the settings folder (right-click, "Open settings folder"),
 then restart. Do not share that file.
 
 The glass takes its colour from the album art, and words light up as they are
-sung. Drag to move, drag the bottom-right corner to resize, mouse wheel for text
+sung. Click a line to jump the song to it. Drag to move, drag the bottom-right corner to resize, mouse wheel for text
 size, right-click for options.
 """
 
@@ -40,7 +40,7 @@ from winrt.windows.media.control import (
 )
 from winrt.windows.storage.streams import DataReader
 
-VERSION = "1.0.0"
+VERSION = "1.1.0"
 PROJECT_URL = "https://github.com/shouryap4132/floating-lyrics"
 
 # The .exe unpacks itself to a temporary folder, so it keeps its files in AppData.
@@ -79,6 +79,8 @@ class NowPlaying:
     def __init__(self):
         self.track = None  # (title, artist, album, duration_seconds)
         self.art = None  # album cover, as image file bytes
+        self._loop = self._session = None
+        self._seeked_at = 0.0
         self._position = 0.0
         self._read_at = time.monotonic()
         self._playing = False
@@ -89,7 +91,23 @@ class NowPlaying:
             return self._position
         return self._position + (time.monotonic() - self._read_at)
 
+    def seek(self, seconds):
+        """Jump Spotify to this point in the song."""
+        session, loop = self._session, self._loop
+        if session is None or loop is None:
+            return
+        seconds = max(0.0, seconds)
+        # Move the lyrics at once; Spotify takes a moment to report the jump.
+        self._position, self._read_at = seconds, time.monotonic()
+        self._seeked_at = self._read_at
+
+        async def change():
+            await session.try_change_playback_position_async(int(seconds * 10_000_000))
+
+        asyncio.run_coroutine_threadsafe(change(), loop)
+
     async def _run(self):
+        self._loop = asyncio.get_running_loop()
         manager = None
         while True:
             try:
@@ -105,6 +123,7 @@ class NowPlaying:
              if "spotify" in s.source_app_user_model_id.lower()),
             None,
         )
+        self._session = session
         if session is None:
             self.track, self._playing = None, False
             return
@@ -121,7 +140,9 @@ class NowPlaying:
             if 0 <= age < 3600:
                 position += age
 
-        self._position, self._read_at, self._playing = position, time.monotonic(), playing
+        if time.monotonic() - self._seeked_at > 1.0:  # not a stale pre-jump position
+            self._position, self._read_at = position, time.monotonic()
+        self._playing = playing
         try:
             self.art = await self._read_art(info)
         except OSError:
@@ -495,6 +516,10 @@ class Overlay(QWidget):
         self.now = 0.0        # song position, in seconds
         self.credit = []      # [(label, link or None)] shown after the last line
         self.links = []       # [(area, link)] as last drawn
+        self.starts = []      # when each line starts, if it can be jumped to
+        self.areas = []       # [(area, line number)] as last drawn
+        self.hover = None     # line under the mouse
+        self.pressed = None   # where the left button went down
         self.art = None
         self.art_tint = TINTS["Dark"]
         self.tint = list(TINTS["Dark"])   # eases towards the wanted colour
@@ -540,7 +565,7 @@ class Overlay(QWidget):
     def current_lines(self):
         """The lines to display, their word timings, and the current index."""
         track = self.player.track
-        self.credit = []
+        self.credit, self.starts = [], []
         if track is None:
             return ["Play something on Spotify"], [[]], 0
         if track not in self.cache or time.time() - self.cache[track][0] > CACHE_SECONDS:
@@ -552,6 +577,7 @@ class Overlay(QWidget):
         _, timed, self.credit = self.cache[track]
         if not timed:
             return ["No lyrics found for this song"], [[]], 0
+        self.starts = [line[0] for line in timed]
         index = bisect_right(timed, self.now, key=lambda line: line[0]) - 1
         return [line[1] for line in timed], [line[2] for line in timed], index
 
@@ -657,6 +683,7 @@ class Overlay(QWidget):
         painter.setFont(self.text_font())
         metrics = QFontMetricsF(self.text_font())
         size = self.settings["size"]
+        self.areas = []
 
         for i, (top, height, words) in enumerate(self.rows):
             y = top - self.scroll
@@ -664,7 +691,11 @@ class Overlay(QWidget):
                 continue
             glow = self.glow[i]
             edge = max(0.0, min(1.0, min(y + height, self.height() - y) / (size * 2.0)))
+            if i < len(self.starts):
+                self.areas.append((QRectF(0, y - size * 0.35, self.width(), height + size * 0.7), i))
             dim = (0.5 if i == self.current + 1 else 0.34) * edge
+            if i == self.hover:
+                dim = max(dim, 0.75)
             bright = QColor(255, 255, 255, round(255 * (dim + (1.0 - dim) * glow)))
             faint = QColor(255, 255, 255, round(255 * (dim + (0.4 - dim) * glow)))
 
@@ -726,6 +757,19 @@ class Overlay(QWidget):
 
     # -- mouse and keyboard
 
+    def line_at(self, point):
+        return next((i for area, i in self.areas if area.contains(point)), None)
+
+    def set_hover(self, line):
+        if line != self.hover:
+            self.hover = line
+            self.update()
+
+    def jump_to(self, line):
+        if line is not None and line < len(self.starts):
+            # The timing adjustment shifts lyrics against the song, so undo it.
+            self.player.seek(self.starts[line] - self.settings["offset"])
+
     def in_grip(self, point):
         return point.x() > self.width() - GRIP and point.y() > self.height() - GRIP
 
@@ -738,10 +782,26 @@ class Overlay(QWidget):
         elif self.in_grip(event.position()):
             self.windowHandle().startSystemResize(Qt.RightEdge | Qt.BottomEdge)
         else:
-            self.windowHandle().startSystemMove()
+            self.pressed = event.position()  # a click or the start of a drag
+
+    def mouseReleaseEvent(self, event):
+        if event.button() == Qt.LeftButton and self.pressed is not None:
+            self.pressed = None
+            self.jump_to(self.line_at(event.position()))
+
+    def leaveEvent(self, event):
+        self.set_hover(None)
 
     def mouseMoveEvent(self, event):
-        if self.link_at(event.position()):
+        if self.pressed is not None:
+            moved = (event.position() - self.pressed).manhattanLength()
+            if moved >= QApplication.startDragDistance():
+                self.pressed = None
+                self.windowHandle().startSystemMove()
+            return
+        line = None if self.in_grip(event.position()) else self.line_at(event.position())
+        self.set_hover(line)
+        if self.link_at(event.position()) or line is not None:
             self.setCursor(Qt.PointingHandCursor)
         else:
             self.setCursor(Qt.SizeFDiagCursor if self.in_grip(event.position()) else Qt.ArrowCursor)
